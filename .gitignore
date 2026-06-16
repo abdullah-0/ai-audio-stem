@@ -1,0 +1,48 @@
+# --- Runtime data / job artifacts (3.4 GB, never commit) ---
+data/
+data/jobs/
+
+# --- Test / sample media ---
+sample.mp3
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+
+# --- Python caches & build ---
+__pycache__/
+*.py[cod]
+*$py.class
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- IDE / editor ---
+.idea/
+.vscode/
+*.swp
+
+# --- OS noise ---
+.DS_Store
+Thumbs.db
+
+# --- Secrets (none present today; guard for the future) ---
+.env
+.env.*
+*.key
+*.pem
+
+# --- Local Claude settings ---
+.claude/settings.local.json
+
+
+*.pdf

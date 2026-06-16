@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+
+{% block title %}Results — {{ job.original_filename }}{% endblock %}
+
+{% block content %}
+<div class="max-w-3xl mx-auto">
+  <div class="mb-4 flex items-center gap-3 text-sm">
+    <span class="text-zinc-400">File:</span>
+    <span class="font-medium">{{ job.original_filename }}</span>
+    <span class="text-xs px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800">{{ job.status.value }}</span>
+    {% if job.reference_used %}
+    <span class="text-xs px-2 py-0.5 rounded bg-emerald-950 border border-emerald-900 text-emerald-300">
+      reference-guided {{ job.reference_window }}
+    </span>
+    {% endif %}
+  </div>
+
+  {% if job.status == "failed" %}
+    <div class="bg-red-950 border border-red-900 text-red-300 rounded-2xl p-6">
+      <div class="font-medium mb-1">Processing failed</div>
+      <pre class="text-xs whitespace-pre-wrap text-red-400">{{ job.error }}</pre>
+      <a href="/" class="inline-block mt-4 text-sm underline">Try another file</a>
+    </div>
+
+  {% elif job.status == "completed" %}
+    <!-- Completed: show original + stems -->
+    <div class="mb-8">
+      <h3 class="font-medium mb-2 text-sm tracking-wide text-zinc-400">ORIGINAL</h3>
+      <audio controls class="audio-player w-full" src="/download/{{ job.id }}/original"></audio>
+    </div>
+
+    <div class="flex items-baseline justify-between gap-3 mb-3">
+      <h3 class="font-medium text-sm tracking-wide text-zinc-400">STEMS</h3>
+      <p class="text-[11px] text-zinc-500">
+        Toggle <span class="text-emerald-300">Enhanced</span> / Raw to hear the restoration. Position is kept.
+      </p>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {% for name in ["vocals", "drums", "bass", "other"] %}
+        {% if name in job.stems %}
+        <div class="stem-card bg-zinc-900 border border-zinc-800 rounded-2xl p-4"
+             data-enhanced="/download/{{ job.id }}/{{ name }}"
+             data-raw="/download/{{ job.id }}/{{ name }}_raw">
+          <div class="flex items-center justify-between gap-2 mb-3">
+            <div class="font-medium capitalize">{{ name }}</div>
+            <div class="flex items-center gap-2">
+              <!-- A/B before/after toggle (POC req 5). Default = enhanced. -->
+              <div class="inline-flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5 text-[11px] font-medium">
+                <button type="button" data-mode="enhanced"
+                        class="ab-btn px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-300 transition-colors">Enhanced</button>
+                <button type="button" data-mode="raw"
+                        class="ab-btn px-2.5 py-1 rounded-md text-zinc-400 hover:text-zinc-200 transition-colors">Raw</button>
+              </div>
+              <a href="/download/{{ job.id }}/{{ name }}"
+                 class="text-xs px-3 py-1 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700">WAV</a>
+            </div>
+          </div>
+          <audio controls class="stem-audio audio-player w-full" src="/download/{{ job.id }}/{{ name }}"></audio>
+        </div>
+        {% endif %}
+      {% endfor %}
+    </div>
+
+    <script>
+      // Per-stem A/B toggle: swap the audio source between enhanced and raw while
+      // preserving playback position and play state, so the restoration is audible on
+      // the same moment of the track. No dependency (POC asks for a simple/basic UI).
+      document.querySelectorAll(".stem-card").forEach((card) => {
+        const audio = card.querySelector(".stem-audio");
+        const buttons = card.querySelectorAll(".ab-btn");
+        const urls = { enhanced: card.dataset.enhanced, raw: card.dataset.raw };
+        let mode = "enhanced";
+
+        function paint(active) {
+          buttons.forEach((b) => {
+            const on = b.dataset.mode === active;
+            b.classList.toggle("bg-emerald-500/15", on && active === "enhanced");
+            b.classList.toggle("text-emerald-300", on && active === "enhanced");
+            b.classList.toggle("bg-zinc-700", on && active === "raw");
+            b.classList.toggle("text-zinc-100", on && active === "raw");
+            b.classList.toggle("text-zinc-400", !on);
+          });
+        }
+
+        function setMode(next) {
+          if (next === mode) return;
+          mode = next;
+          const t = audio.currentTime;
+          const wasPlaying = !audio.paused && !audio.ended;
+          audio.src = urls[next];
+          audio.addEventListener("loadedmetadata", function once() {
+            audio.removeEventListener("loadedmetadata", once);
+            try { audio.currentTime = t; } catch (e) { /* duration mismatch: start at 0 */ }
+            if (wasPlaying) audio.play().catch(() => {});
+          });
+          paint(next);
+        }
+
+        buttons.forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+      });
+    </script>
+
+    <div class="mt-6 flex flex-wrap gap-3">
+      <a href="/download/{{ job.id }}/zip"
+         class="px-5 py-2.5 rounded-2xl bg-white text-black text-sm font-medium">Download all as ZIP</a>
+      <a href="/" class="px-5 py-2.5 rounded-2xl border border-zinc-700 hover:bg-zinc-900 text-sm">Process another track</a>
+    </div>
+
+  {% else %}
+    <!-- Processing / pending -->
+    <div id="processing-panel" class="bg-zinc-900 border border-zinc-800 rounded-2xl p-8">
+      <div class="flex items-center gap-3 mb-4">
+        <div class="animate-spin h-4 w-4 border-2 border-white/70 border-t-transparent rounded-full"></div>
+        <div class="font-medium">Processing your track…</div>
+      </div>
+
+      <div class="mb-2">
+        <div class="h-2 bg-zinc-800 rounded-full overflow-hidden">
+          <div id="progress-bar" class="h-2 bg-white transition-all" style="width: {{ job.progress }}%"></div>
+        </div>
+      </div>
+
+      <div id="step-text" class="text-sm text-zinc-400 font-mono">{{ job.current_step or "Queued" }}</div>
+      <div class="text-[10px] text-zinc-500 mt-1">This page updates automatically. Separation (HT-Demucs) is the longest phase.</div>
+    </div>
+
+    <script>
+      (function () {
+        const jobId = "{{ job.id }}";
+        const bar = document.getElementById("progress-bar");
+        const step = document.getElementById("step-text");
+        const panel = document.getElementById("processing-panel");
+
+        async function poll() {
+          try {
+            const res = await fetch(`/api/jobs/${jobId}/status`);
+            if (!res.ok) return;
+            const data = await res.json();
+
+            if (bar) bar.style.width = Math.max(1, Math.min(100, data.progress || 0)) + "%";
+            if (step) step.textContent = data.current_step || "";
+
+            if (data.status === "completed" || data.status === "failed") {
+              // Full reload so the whole results UI appears cleanly
+              window.location.reload();
+              return;
+            }
+          } catch (e) {
+            // ignore transient network hiccups
+          }
+          setTimeout(poll, 1600);
+        }
+
+        // kick off
+        setTimeout(poll, 900);
+      })();
+    </script>
+  {% endif %}
+</div>
+{% endblock %}

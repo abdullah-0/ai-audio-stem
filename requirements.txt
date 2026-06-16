@@ -1,0 +1,15 @@
+# pip/venv fallback for testers without Poetry. Mirrors pyproject.toml [project.dependencies].
+# Requires Python 3.14 (torch ships cp314 wheels from 2.11). See README "How to run locally".
+fastapi>=0.115,<0.116
+uvicorn[standard]>=0.30,<0.31
+jinja2>=3.1,<4.0
+python-multipart>=0.0.18,<0.1
+torch>=2.11,<2.12
+torchaudio>=2.11,<2.12
+demucs
+noisereduce>=3.0,<4.0
+numpy>=2.0,<3.0
+scipy>=1.14,<2.0
+soundfile>=0.12,<0.13
+pydantic-settings>=2.0,<3.0
+python-dotenv>=1.0,<2.0

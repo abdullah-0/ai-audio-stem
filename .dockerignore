@@ -1,0 +1,19 @@
+# Keep the build context small and free of host-only / runtime artifacts.
+.git
+.idea
+.claude
+.ruff_cache
+__pycache__
+**/__pycache__
+*.pyc
+.venv
+venv
+env
+
+# Runtime job working dirs (recreated on startup) and local env overrides.
+data/jobs
+.env
+
+# Not needed inside the image.
+poetry.lock
+*.pdf

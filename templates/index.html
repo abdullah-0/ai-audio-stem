@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+
+{% block title %}Upload — AI Audio Stem Platform{% endblock %}
+
+{% block content %}
+<div class="max-w-xl mx-auto">
+  <div class="bg-zinc-900 border border-zinc-800 rounded-2xl p-8">
+    <h2 class="text-xl font-medium mb-2">Upload audio for stem separation + enhancement</h2>
+    <p class="text-zinc-400 text-sm mb-6">
+      Separates into <strong>Vocals, Drums, Bass, Other</strong> using HT-Demucs (fine-tuned).<br>
+      Then applies artifact reduction, spectral repair, harmonic reconstruction and multiband saturation targeted at Suno-generated tracks.
+    </p>
+
+    <!-- Model-readiness banner: the model is downloaded + loaded on server startup. Until it
+         is ready, this shows the status (first run pulls ~324 MB of weights) and the Separate
+         button below stays disabled. JS at the bottom polls /api/model/status. -->
+    <div id="model-banner" class="hidden mb-5 rounded-xl border p-4 text-sm" role="status" aria-live="polite">
+      <div class="flex items-center gap-3">
+        <div id="model-spinner" class="animate-spin h-4 w-4 border-2 border-amber-300/70 border-t-transparent rounded-full"></div>
+        <div id="model-banner-text" class="leading-snug"></div>
+      </div>
+    </div>
+
+    <form action="/upload" method="post" enctype="multipart/form-data" class="space-y-4">
+      <div>
+        <label class="block text-sm mb-1.5 text-zinc-400">Audio file (MP3, WAV, FLAC, etc.)</label>
+        <input
+          type="file"
+          name="file"
+          accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg"
+          required
+          class="block w-full text-sm file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-sm file:font-medium file:bg-white file:text-black hover:file:bg-zinc-200"
+        >
+        <p class="text-[11px] text-zinc-500 mt-1">Recommended &lt; 30 MB for fast testing. Larger files will be rejected.</p>
+      </div>
+
+      <!-- Reference-guided mode (POC bonus): match each stem's tone toward a clean section. -->
+      <div class="rounded-xl border border-zinc-800 bg-zinc-950/50 p-4">
+        <label class="flex items-center gap-2 text-sm cursor-pointer select-none">
+          <input type="checkbox" id="ref-toggle" class="accent-white">
+          <span>Reference-guided enhancement <span class="text-zinc-500">(optional)</span></span>
+        </label>
+        <p class="text-[11px] text-zinc-500 mt-1.5">
+          If the track has a clean section (a clear intro, a less-processed verse), give its time range.
+          Each stem's muddy or thin parts are then tone-matched toward that clean reference.
+        </p>
+        <div id="ref-fields" class="grid grid-cols-2 gap-3 mt-3" style="display:none">
+          <div>
+            <label class="block text-[11px] mb-1 text-zinc-400">Clean start (seconds)</label>
+            <input type="number" name="ref_start" min="0" step="0.1" placeholder="e.g. 12"
+                   class="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm">
+          </div>
+          <div>
+            <label class="block text-[11px] mb-1 text-zinc-400">Clean end (seconds)</label>
+            <input type="number" name="ref_end" min="0" step="0.1" placeholder="e.g. 18"
+                   class="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm">
+          </div>
+        </div>
+      </div>
+
+      <button
+        id="separate-btn"
+        type="submit"
+        disabled
+        class="w-full rounded-2xl bg-white text-black font-medium py-3 text-sm active:scale-[0.985] transition disabled:opacity-50 disabled:cursor-not-allowed">
+        <span id="separate-btn-label">Checking model…</span>
+      </button>
+      <p id="compute-line" class="hidden text-[11px] text-zinc-500 text-center"></p>
+    </form>
+
+    <div class="mt-6 text-[11px] text-zinc-500 leading-relaxed">
+      Processing runs in the background. You will see live progress (separation is the slowest step).
+      Results include individual downloadable WAV stems and a ZIP of everything.
+    </div>
+  </div>
+
+  <div class="text-center mt-4 text-xs text-zinc-500">
+    Built for the POC job task • FastAPI + Jinja + Pydantic
+  </div>
+</div>
+
+<script>
+  (function () {
+    const form = document.querySelector('form[action="/upload"]');
+    const toggle = document.getElementById("ref-toggle");
+    const fields = document.getElementById("ref-fields");
+    const inputs = fields.querySelectorAll("input");
+
+    function sync() {
+      const on = toggle.checked;
+      fields.style.display = on ? "grid" : "none";
+      // Disabled inputs are not submitted, so an unchecked box sends nothing.
+      inputs.forEach((i) => { i.disabled = !on; });
+    }
+    toggle.addEventListener("change", sync);
+    sync();
+
+    // Drop blank values on submit so FastAPI treats them as absent (not "").
+    form.addEventListener("submit", () => {
+      inputs.forEach((i) => { if (i.value.trim() === "") i.disabled = true; });
+    });
+  })();
+</script>
+
+<script>
+  // Model-readiness gate: keep the Separate button disabled until the server reports the
+  // model is downloaded and loaded. Polls /api/model/status (fast first check for a warm
+  // cache, then every 1.5s) and reflects download / load / error states in the banner.
+  (function () {
+    const banner = document.getElementById("model-banner");
+    const bannerText = document.getElementById("model-banner-text");
+    const spinner = document.getElementById("model-spinner");
+    const btn = document.getElementById("separate-btn");
+    const btnLabel = document.getElementById("separate-btn-label");
+    const computeLine = document.getElementById("compute-line");
+
+    const DEVICE_LABEL = {
+      cuda: "CUDA GPU",
+      mps: "Apple GPU (MPS)",
+      cpu: "CPU — separation will be slower",
+    };
+    const INFO_CLASSES = ["border-amber-900", "bg-amber-950/40", "text-amber-200"];
+    const ERROR_CLASSES = ["border-red-900", "bg-red-950", "text-red-300"];
+
+    function showBanner(text, isError) {
+      banner.classList.remove("hidden", ...INFO_CLASSES, ...ERROR_CLASSES);
+      banner.classList.add(...(isError ? ERROR_CLASSES : INFO_CLASSES));
+      spinner.classList.toggle("hidden", isError);
+      bannerText.textContent = text;
+    }
+
+    function markReady(device) {
+      banner.classList.add("hidden");
+      btn.disabled = false;
+      btnLabel.textContent = "Separate & Enhance";
+      computeLine.textContent = "Compute: " + (DEVICE_LABEL[device] || device || "unknown");
+      computeLine.classList.remove("hidden");
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch("/api/model/status", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.ready) {
+            markReady(data.device);
+            return; // ready: stop polling
+          }
+          showBanner(data.status || (data.error ? data.error : "Preparing model…"), !!data.error);
+        }
+      } catch (e) {
+        // transient network hiccup: stay gated and retry
+      }
+      setTimeout(poll, 1500);
+    }
+
+    setTimeout(poll, 200);
+  })();
+</script>
+{% endblock %}

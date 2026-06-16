@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}AI Audio Stem Platform — POC{% endblock %}</title>
+  <!-- Self-hosted, prebuilt Tailwind (no runtime CDN). Regenerate after changing template
+       classes: npx tailwindcss@3.4.17 -i static/css/input.css -o static/css/app.css \
+       --content "./templates/**/*.html" --minify -->
+  <link rel="stylesheet" href="/static/css/app.css">
+  <style>
+    .audio-player { width: 100%; }
+  </style>
+</head>
+<body class="bg-zinc-950 text-zinc-200">
+  <div class="max-w-5xl mx-auto px-4 py-8">
+    <header class="flex items-center justify-between mb-8">
+      <div>
+        <h1 class="text-3xl font-semibold tracking-tight">AI Audio Stem Platform</h1>
+        <p class="text-zinc-400 text-sm">HT-Demucs + enhancement POC</p>
+      </div>
+      <a href="/" class="text-sm px-3 py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800">New upload</a>
+    </header>
+
+    {% block content %}{% endblock %}
+
+    <footer class="mt-12 text-xs text-zinc-500">
+      POC for job task. Max ~30 MB files. Processing time varies (CPU can be 5–20+ min).
+    </footer>
+  </div>
+</body>
+</html>
