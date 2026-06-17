@@ -36,7 +36,7 @@ RUN useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /cache /app
 USER appuser
 
-# Model weights (~324 MB) download on first start into TORCH_HOME. Mount a volume here
+# Model weights (~400 MB: htdemucs_ft + htdemucs_6s) download on first start into TORCH_HOME. Mount a volume here
 # to persist them across container restarts and avoid re-downloading.
 VOLUME ["/cache/torch"]
 

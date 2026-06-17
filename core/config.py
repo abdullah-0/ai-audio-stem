@@ -20,8 +20,10 @@ class Settings(BaseSettings):
     job_retention_hours: float = 6.0
     cleanup_interval_minutes: float = 30.0
 
-    # Separation model (HT-Demucs fine-tuned bag)
+    # Separation model (HT-Demucs fine-tuned bag): vocals / drums / bass / other.
     demucs_model: str = "htdemucs_ft"
+    # Instrument model (HT-Demucs 6-source): adds guitar + piano (the POC's 2+ instruments).
+    instruments_model: str = "htdemucs_6s"
 
     # CORS (comma-separated origins; "*" for local dev)
     cors_origins: str = "*"

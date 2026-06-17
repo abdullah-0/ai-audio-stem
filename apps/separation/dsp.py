@@ -31,12 +31,14 @@ from core.config import get_settings  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-# Default model htdemucs_ft is a bag of 4 signatures, ~81 MB each. Used only to size the
-# one-time download message; the real readiness signal is the model load completing.
-WEIGHTS_MB = 324
+# First run downloads two models: htdemucs_ft (bag of 4, ~324 MB) + htdemucs_6s (~80 MB).
+# Used only to size the one-time download message; the real readiness signal is the load completing.
+WEIGHTS_MB = 400
 
-_model = None
-_device: str | None = None
+# One entry per model name (htdemucs_ft for vocals/drums/bass, htdemucs_6s for guitar/piano).
+# Both can be resident at once: their weights are small (<0.5 GB total) and apply_model
+# chunks the audio, so peak VRAM is bounded by the segment, not the sum of the weights.
+_models: dict[str, tuple[object, str]] = {}
 _load_lock = threading.Lock()
 
 
@@ -75,29 +77,31 @@ def weights_cached() -> bool:
         return False
 
 
-def get_model_and_device():
-    """Lazy-load the HT-Demucs fine-tuned bag once per process.
+def get_model_and_device(name: str | None = None):
+    """Lazy-load a demucs model by name once per process; cache it keyed by name.
 
     demucs 4.0.1 on PyPI ships only the low-level API (no demucs.api), so separation
-    uses get_model + apply_model directly. htdemucs_ft is a bag of 4 models, chosen for
-    the best vocal quality the POC emphasizes. The lock makes the load idempotent so the
-    startup pre-warm thread and a job can never download/load twice.
+    uses get_model + apply_model directly. The default (htdemucs_ft) is a bag of 4 models,
+    chosen for the best vocal quality the POC emphasizes; htdemucs_6s is loaded alongside
+    it to add the guitar and piano stems. The lock makes each load idempotent so the
+    startup pre-warm thread and a job can never download/load the same model twice.
     """
-    global _model, _device
-    if _model is not None:
-        return _model, _device
+    name = name or get_settings().demucs_model
+    cached = _models.get(name)
+    if cached is not None:
+        return cached
 
     with _load_lock:
-        if _model is not None:  # another thread finished while we waited
-            return _model, _device
-        _device = _pick_device()
-        name = get_settings().demucs_model
-        logger.info("model.loading name=%s device=%s (first run downloads weights)", name, _device)
+        cached = _models.get(name)
+        if cached is not None:  # another thread finished while we waited
+            return cached
+        device = _pick_device()
+        logger.info("model.loading name=%s device=%s (first run downloads weights)", name, device)
         model = get_model(name)
-        model.to(_device)
+        model.to(device)
         model.eval()
-        _model = model
-        return _model, _device
+        _models[name] = (model, device)
+        return _models[name]
 
 
 def load_audio(path: Path, samplerate: int, channels: int) -> torch.Tensor:
@@ -157,6 +161,58 @@ def separate_sources(
     rstd, rmean = float(ref.std()), float(ref.mean())
     sources = (estimates[0] * rstd + rmean).cpu().numpy()
     return {name: sources[i] for i, name in enumerate(model.sources)}
+
+
+# ---- Drum component split: kick / snare / hi-hats (POC drum sub-stems) ----
+
+
+def _sos_band(sr: int, low: float | None = None, high: float | None = None, order: int = 4):
+    """Butterworth SOS for a low/high/band-pass, normalized to Nyquist. Low+high -> band."""
+    nyq = sr / 2.0
+    if low is not None and high is not None:
+        return signal.butter(order, [low / nyq, high / nyq], btype="band", output="sos")
+    if low is not None:
+        return signal.butter(order, low / nyq, btype="high", output="sos")
+    return signal.butter(order, high / nyq, btype="low", output="sos")
+
+
+def _split_drums_mono(y: np.ndarray, sr: int) -> dict[str, np.ndarray]:
+    """Band-split one channel of a drum stem into kick / snare / hi-hats.
+
+    Heuristic and intentionally simple (the repo's pragmatic-DSP line, same approach as the
+    drumsep project): each element is pulled from the frequency range where its energy
+    concentrates. The snare combines its low-mid body with its high-frequency crack; the
+    kick band is excluded from the snare so low thumps do not bleed up. Bands overlap, so
+    the parts are perceptual splits, not a lossless decomposition that sums back to the input.
+    """
+    kick = signal.sosfilt(_sos_band(sr, high=110.0), y)  # sub / low thump
+    body = signal.sosfilt(_sos_band(sr, low=160.0, high=450.0), y)  # snare fundamental
+    crack = signal.sosfilt(_sos_band(sr, low=1800.0, high=6500.0), y)  # snare crack / snares
+    snare = body + 0.8 * crack
+    hihats = signal.sosfilt(_sos_band(sr, low=7000.0), y)  # hats / cymbal sizzle
+    return {
+        "kick": kick.astype(np.float32),
+        "snare": snare.astype(np.float32),
+        "hihats": hihats.astype(np.float32),
+    }
+
+
+def split_drums(drums: np.ndarray, sr: int) -> dict[str, np.ndarray]:
+    """Split a separated drums stem into kick / snare / hi-hats.
+
+    Accepts (channels, samples) or (samples,) and preserves the channel layout. Pure DSP,
+    no extra model: chosen over LarsNet (CC BY-NC license, 16 kHz output) so the result is
+    license-clean and stays at the track's full sample rate.
+    """
+    if drums.ndim == 2:
+        per_channel = [
+            _split_drums_mono(drums[c].astype(np.float32), sr) for c in range(drums.shape[0])
+        ]
+        return {
+            name: np.stack([ch[name] for ch in per_channel], axis=0).astype(np.float32)
+            for name in ("kick", "snare", "hihats")
+        }
+    return _split_drums_mono(drums.astype(np.float32), sr)
 
 
 # ---- Enhancement (addresses the four POC requirements) ----
@@ -315,9 +371,11 @@ def enhance_stem(
     # 5. Multiband saturation (fullness, reduced sparseness/muddiness).
     y = _multiband_saturation(y, sr)
 
-    # Final safety clip + peak normalize.
-    y = np.clip(y, -0.99, 0.99)
-    peak = np.max(np.abs(y)) or 1.0
-    if peak > 0.0:
-        y = y / (peak / 0.96)
+    # Safety-limit only: attenuate to avoid clipping, but never amplify. Upward make-up gain
+    # would blow a near-silent stem (e.g. the vocal of an instrumental track) up into audible
+    # noise, and would flatten the relative balance between stems so they no longer sum to the
+    # mix. Stems are delivered at their natural separated level.
+    peak = float(np.max(np.abs(y)))
+    if peak > 0.99:
+        y = y * (0.99 / peak)
     return y.astype(np.float32)

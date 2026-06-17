@@ -37,7 +37,7 @@
     </div>
 
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-      {% for name in ["vocals", "drums", "bass", "other"] %}
+      {% for name in ["vocals", "drums", "kick", "snare", "hihats", "bass", "guitar", "piano", "other"] %}
         {% if name in job.stems %}
         <div class="stem-card bg-zinc-900 border border-zinc-800 rounded-2xl p-4"
              data-enhanced="/download/{{ job.id }}/{{ name }}"

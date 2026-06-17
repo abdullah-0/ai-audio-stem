@@ -7,8 +7,10 @@ package).
 ## What it does (matches the POC requirements)
 
 1. **Audio Upload** — Web UI (FastAPI + Jinja). Accepts WAV/FLAC/OGG/MP3 up to 30 MB.
-2. **Stem Separation** — HT-Demucs fine-tuned (`htdemucs_ft`, a bag of 4 models) into the four
-   standard stems: **Vocals, Drums, Bass, Other**.
+2. **Stem Separation** — HT-Demucs fine-tuned (`htdemucs_ft`, a bag of 4 models) for **Vocals,
+   Drums, Bass, Other**, plus HT-Demucs 6-source (`htdemucs_6s`) for **Guitar, Piano** (the 2+
+   instruments), plus a DSP band-split of the drums into **Kick, Snare, Hi-hats**. Nine stems in
+   all. See `submission/Part 2 - Audio Challenge Workflow.pdf`.
 3. **Stem Enhancement / Restoration** — Post-processing aimed at common Suno artifacts:
    - Artifact reduction / spectral denoising (`noisereduce`).
    - Light spectral repair for clicks and gaps (derivative spike ducking).
@@ -46,7 +48,7 @@ libsndfile, no model pre-download.
 #    CUDA wheels are never downloaded.
 docker build -t aiaudio:cpu .
 
-# 2. Run it. The named volume caches the ~324 MB model weights, so later starts are instant.
+# 2. Run it. The named volume caches the ~400 MB model weights (ft + 6s), so later starts are instant.
 docker run --rm -p 8000:8000 -v aiaudio_torch:/cache/torch aiaudio:cpu
 ```
 
@@ -113,11 +115,11 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 > `pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu` before
 > `pip install -r requirements.txt`.
 
-### 3. First run downloads the model weights (~324 MB, one-time)
+### 3. First run downloads the model weights (~400 MB, one-time)
 
 On startup the server begins downloading and loading the HT-Demucs model. Open
 http://localhost:8000 and the upload page shows a **"Preparing model…"** banner; the **Separate**
-button stays disabled until the weights are ready. The first download is ~324 MB and can take a few
+button stays disabled until the weights are ready. The first download is ~400 MB (two models) and can take a few
 minutes; after that it is cached and every later start is instant.
 
 - Cache location: `~/.cache/torch/hub/checkpoints/` (Linux/macOS),
@@ -145,12 +147,15 @@ apps/
   separation/                # the one feature (audio stem separation + enhancement)
     schemas.py               # Pydantic DTOs: JobStatus, JobStatusEnum
     jobs.py                  # In-memory JobManager + process-lifetime singletons
-    dsp.py                   # Pure compute: separation + enhancement + audio loading
-    service.py               # Orchestration: dispatch, job pipeline, downloads, cleanup sweep
+    dsp.py                   # Pure compute: separation + drum split + enhancement + audio loading
+    service.py               # Orchestration: separate_all pipeline, job dispatch, downloads, cleanup
     routes.py                # Thin HTTP handlers
+scripts/
+  process_test_files.py      # Reproducible batch: the two test files -> full stem set + ZIPs
 templates/                   # Jinja (base, index, results)
 static/css/                  # Prebuilt, self-hosted Tailwind (app.css) + its input.css
 data/jobs/                   # Per-job working dirs (input, original, stems/), auto-pruned by TTL
+deliverables/                # Batch script output: separated + enhanced stems (gitignored)
 ```
 
 ## Key technical decisions
@@ -177,7 +182,7 @@ data/jobs/                   # Per-job working dirs (input, original, stems/), a
 - **Job handling**: In-memory store + `ThreadPoolExecutor(1)` + `run_in_executor` keep the long
   Demucs work off the event loop and serialize heavy jobs (GPU + memory safety).
 - **Startup pre-warm + device selection**: the model is downloaded and loaded on startup in a
-  daemon thread (FastAPI `lifespan`), so the ~324 MB first-run weight fetch is surfaced as a
+  daemon thread (FastAPI `lifespan`), so the ~400 MB first-run weight fetch is surfaced as a
   "preparing model" banner with the upload gated until ready (`/api/model/status`), not a frozen
   progress bar mid-job. Device is auto-selected CUDA → MPS (Apple Silicon) → CPU, with
   `PYTORCH_ENABLE_MPS_FALLBACK=1` so unsupported ops degrade to CPU on Macs instead of crashing.
@@ -220,29 +225,50 @@ The `core` / feature-package split makes these changes localized.
 
 Verified locally on this machine (RTX 4060, CUDA, Python 3.14, torch 2.11):
 
-- End-to-end pipeline on synthetic audio (base and reference-guided): 4 stems, correct rate/length,
+- **Both test files, full 9-stem pipeline** (`scripts/process_test_files.py`): `htdemucs_ft` +
+  `htdemucs_6s` + DSP drum split produced vocals/drums/kick/snare/hihats/bass/guitar/piano/other
+  for File A (~73 s) and File B (~92 s), all **44.1 kHz / stereo / 24-bit**, full length, distinct
+  drum-band levels, per-file ZIP. File A is an instrumental (near-silent vocal); File B has a
+  strong vocal. Stems delivered at natural levels (no per-stem normalization blow-up).
+- **App pipeline smoke test** (`process_job`): app imports, a job runs end to end to `completed`,
+  writes 9 enhanced + 9 raw stems, download resolution works for vocals/kick/piano/original,
+  unknown stems are rejected, and the ZIP holds the 9 stems + original.
+- End-to-end pipeline on synthetic audio (base and reference-guided): correct rate/length,
   24-bit WAV output.
 - Full HTTP flow: `/health`, index render, `POST /upload` (303 redirect), live status polling to
   completion, results page, single-stem download (24-bit WAV), all-stems ZIP, and error states
   (404 unknown job, 404 unknown stem, 422 missing file).
 - Startup model gate: warm cache reports `ready` instantly with the active device
   (`/api/model/status`); cold cache (temp `TORCH_HOME`) reports the "Downloading model weights
-  (~324 MB)" state with the upload gated until ready.
+  (~400 MB)" state with the upload gated until ready.
 - pip fallback path resolves on Python 3.14 (`pip install -r requirements.txt`, dry-run).
 - `ruff check .` and `ruff format --check .`: clean.
-- **Docker CPU image** (no GPU): `docker build` + `docker run` builds with CPU-only torch, loads
-  the model on the **CPU** device, and runs the full upload → separate → enhance → 24-bit WAV
-  stems → ZIP flow end to end; unknown-job/stem return 404. Weights persist in the cache volume,
-  so restarts are instant.
+- **Docker CPU image** (no GPU), re-verified with the current dual-model code: a fresh
+  `docker build` then `docker run` with a clean cache volume downloads both models (ft + 6s), loads
+  them on the **CPU** device, and runs the full upload, separate, enhance, 24-bit WAV stems, and ZIP
+  flow end to end over HTTP. All 9 stems are produced; single-stem downloads and the all-stems ZIP
+  return 200. Weights persist in the cache volume, so restarts are instant.
 
-Not yet run on a real Suno track (pending a provided test file). Run 2-3 files (including one
-challenging Suno track) and record the Loom for submission.
+Both provided test files have now been processed end to end (see above). Remaining: a final listen
+to the stems and a short Loom for submission.
 
 ## Deliverables checklist (for the job task)
 
-- [x] Full source (clean, structured, commented, NoHeck-aligned, ruff-clean)
-- [ ] Short Loom (3-7 min) — record after testing with real files
-- [x] README: how to run, key decisions, scaling thoughts, limitations
+Mapped to the four parts of the technical test. The written parts (1, 3, 4) and the Part 2
+workflow are delivered as **PDFs in the `submission/` folder** (one level up, outside this code
+repo); this repo is the code + the Part 2 audio pipeline.
+
+- [x] **Part 1 — Architecture** (diagram, tech stack, cost estimates, deployment plan):
+  `submission/Part 1 - Architecture.pdf`
+- [x] **Part 2 — Audio challenge** (separated + enhanced stems, code, workflow): code here; stems
+  in `deliverables/` via [scripts/process_test_files.py](scripts/process_test_files.py); workflow
+  in `submission/Part 2 - Audio Challenge Workflow.pdf`
+- [x] **Part 3 — Analysis** (swirling artifacts / lost highs / missing harmonics):
+  `submission/Part 3 - Analysis.pdf`
+- [x] **Part 4 — Cost optimization** (reduce GPU cost by 50%):
+  `submission/Part 4 - Cost Optimization.pdf`
+- [x] Full source (clean, structured, commented, NoHeck-aligned, ruff-clean) + Docker
+- [ ] Short Loom (3-7 min) — record after a final listen to the stems
 
 ## Quick dev commands
 

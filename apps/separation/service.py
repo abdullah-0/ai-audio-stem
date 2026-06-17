@@ -7,19 +7,33 @@ import shutil
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 
 from apps.separation import dsp
-from apps.separation.dsp import enhance_stem, get_model_and_device, load_audio, separate_sources
+from apps.separation.dsp import (
+    enhance_stem,
+    get_model_and_device,
+    load_audio,
+    separate_sources,
+    split_drums,
+)
 from apps.separation.jobs import JobManager, ModelState
 from apps.separation.schemas import JobStatus
+from core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-STEM_ORDER = ["vocals", "drums", "bass", "other"]
+# The full POC stem set, in display order: vocals, the drum kit (full + kick/snare/hi-hats),
+# bass, the two instruments (guitar/piano), and the residual.
+FULL_STEM_ORDER = ["vocals", "drums", "kick", "snare", "hihats", "bass", "guitar", "piano", "other"]
+# Stems that get the full restoration chain. The drum sub-stems are band-split products;
+# further tonal processing smears their transients, so they are only peak-normalized.
+ENHANCE_STEMS = frozenset({"vocals", "drums", "bass", "guitar", "piano", "other"})
 MIN_REFERENCE_SAMPLES = 4096  # enough for a meaningful average spectrum
 
 
@@ -40,7 +54,8 @@ def prewarm_model(model_state: ModelState) -> None:
                     "Please wait, this can take several minutes…"
                 )
             )
-        _, device = get_model_and_device()
+        _, device = get_model_and_device()  # htdemucs_ft: vocals / drums / bass / other
+        get_model_and_device(get_settings().instruments_model)  # htdemucs_6s: guitar / piano
         model_state.update(ready=True, device=device, status="Model ready", error=None)
         logger.info("model.prewarm.ready device=%s", device)
     # Startup boundary: record the failure for the UI instead of crashing the thread.
@@ -79,6 +94,80 @@ def start_job(
     return job_id
 
 
+def separate_all(
+    input_path: Path,
+    on_step: Callable[[float, str], None] | None = None,
+    want_instruments: bool = True,
+) -> tuple[dict[str, np.ndarray], int]:
+    """Separate one file into the full POC stem set as raw (channels, samples) float32 arrays.
+
+    htdemucs_ft gives vocals / drums / bass / other; htdemucs_6s adds guitar + piano (the
+    2+ instruments); the drums stem is then DSP-split into kick / snare / hi-hats. Returns
+    ({stem_name: array}, samplerate). on_step(progress_0_100, label) reports progress and is
+    shared by the web job and the batch script. This is the single source of pipeline truth.
+    """
+
+    def step(progress: float, label: str) -> None:
+        if on_step:
+            on_step(progress, label)
+
+    step(5.0, "Separating stems (HT-Demucs ft)")
+    model, device = get_model_and_device()  # htdemucs_ft
+    sr = model.samplerate
+    wav = load_audio(input_path, sr, model.audio_channels)
+
+    def on_ft_done(done: int, total: int) -> None:
+        step(8.0 + done / total * 40.0, f"Separating stems ({done}/{total} models)")
+
+    base = separate_sources(model, device, wav, on_ft_done)
+    stems: dict[str, np.ndarray] = {
+        name: base[name] for name in ("vocals", "drums", "bass", "other") if name in base
+    }
+
+    if want_instruments:
+        step(50.0, "Separating instruments (HT-Demucs 6s)")
+        imodel, idevice = get_model_and_device(get_settings().instruments_model)
+        # 6s runs at the same rate/channels as ft, so the decoded mix is reused.
+        same = imodel.samplerate == sr and imodel.audio_channels == model.audio_channels
+        iwav = wav if same else load_audio(input_path, imodel.samplerate, imodel.audio_channels)
+        six = separate_sources(imodel, idevice, iwav)
+        for name in ("guitar", "piano"):
+            if six.get(name) is not None:
+                stems[name] = six[name]
+
+    if "drums" in stems:
+        step(64.0, "Splitting drums (kick / snare / hi-hats)")
+        stems.update(split_drums(stems["drums"], sr))
+
+    return stems, sr
+
+
+def _safety_limit(audio: np.ndarray, ceiling: float = 0.99) -> np.ndarray:
+    """Attenuate to avoid clipping, but never amplify. Used for the drum sub-stems, which skip
+    the tonal chain. Keeps each part at its natural level so the kit's balance is preserved."""
+    peak = float(np.max(np.abs(audio)))
+    if peak > ceiling:
+        return (audio * (ceiling / peak)).astype(np.float32)
+    return audio.astype(np.float32)
+
+
+def _finalize_stem(
+    name: str, audio: np.ndarray, sr: int, reference: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (raw, enhanced) as channel-last arrays ready for sf.write.
+
+    Tonal stems get the full restoration chain; drum sub-stems are only peak-normalized so
+    their transients are not smeared by saturation/exciter processing.
+    """
+    raw_out = audio.T if audio.ndim == 2 else audio
+    if name in ENHANCE_STEMS:
+        enhanced = enhance_stem(audio, sr, name, reference=reference)
+    else:
+        enhanced = _safety_limit(audio)
+    enh_out = enhanced.T if enhanced.ndim == 2 else enhanced
+    return raw_out, enh_out
+
+
 def process_job(
     job_id: str,
     input_path: Path,
@@ -97,17 +186,9 @@ def process_job(
         orig_ext = input_path.suffix or ".wav"
         shutil.copy2(input_path, jobs_root / job_id / f"original{orig_ext}")
 
-        job_manager.update_progress(job_id, 5.0, "Separating stems (HT-Demucs ft)")
-        model, device = get_model_and_device()
-        sr = model.samplerate
-        wav = load_audio(input_path, sr, model.audio_channels)
-
-        def on_model_done(done: int, total: int) -> None:
-            job_manager.update_progress(
-                job_id, 8.0 + done / total * 44.0, f"Separating stems ({done}/{total} models)"
-            )
-
-        by_name = separate_sources(model, device, wav, on_model_done)
+        raw_stems, sr = separate_all(
+            input_path, on_step=lambda p, label: job_manager.update_progress(job_id, p, label)
+        )
 
         stem_downloads = {"original": f"/download/{job_id}/original"}
         ref_label: str | None = None
@@ -117,30 +198,26 @@ def process_job(
             ref_label = f"{ref_window[0]:.1f}s-{ref_window[1]:.1f}s"
         reference_applied = False
 
-        for idx, name in enumerate(STEM_ORDER):
-            if name not in by_name:
-                continue
-            stem = by_name[name]  # (channels, samples) float32
+        present = [n for n in FULL_STEM_ORDER if raw_stems.get(n) is not None]
+        for idx, name in enumerate(present):
+            stem = raw_stems[name]  # (channels, samples) float32
 
-            # Slice this stem's clean reference window, clamped to the stem length.
+            # Slice this stem's clean reference window (tonal stems only), clamped to length.
             reference = None
-            if ref_window is not None:
+            if ref_window is not None and name in ENHANCE_STEMS:
                 s, e = max(0, ref_s), min(stem.shape[-1], ref_e)
                 if e - s >= MIN_REFERENCE_SAMPLES:
                     reference = stem[..., s:e]
                     reference_applied = True
 
             step = f"Enhancing {name}" + (" (reference-guided)" if reference is not None else "")
-            job_manager.update_progress(job_id, 55.0 + idx * 10.0, step)
+            job_manager.update_progress(job_id, 66.0 + idx / len(present) * 32.0, step)
 
             # Persist the raw (pre-enhancement) stem so the results page can A/B it against
             # the enhanced one (POC req 5: before/after preview). Kept out of the ZIP below.
-            raw_out = stem.T if stem.ndim == 2 else stem
+            raw_out, enh_out = _finalize_stem(name, stem, sr, reference)
             sf.write(str(stems_dir / f"{name}_raw.wav"), raw_out, sr, subtype="PCM_24")
-
-            enhanced = enhance_stem(stem, sr, name, reference=reference)
-            out = enhanced.T if enhanced.ndim == 2 else enhanced
-            sf.write(str(stems_dir / f"{name}.wav"), out, sr, subtype="PCM_24")
+            sf.write(str(stems_dir / f"{name}.wav"), enh_out, sr, subtype="PCM_24")
             stem_downloads[name] = f"/download/{job_id}/{name}"
 
         if reference_applied:
@@ -153,8 +230,10 @@ def process_job(
         job_manager.mark_failed(job_id, f"{type(exc).__name__}: {exc}")
 
 
-# Every downloadable name: the four enhanced stems, their raw A/B counterparts, the original.
-ALLOWED_DOWNLOADS = frozenset({"original", *STEM_ORDER, *(f"{name}_raw" for name in STEM_ORDER)})
+# Every downloadable name: each enhanced stem, its raw A/B counterpart, and the original.
+ALLOWED_DOWNLOADS = frozenset(
+    {"original", *FULL_STEM_ORDER, *(f"{name}_raw" for name in FULL_STEM_ORDER)}
+)
 
 
 def cleanup_jobs(jobs_root: Path, job_manager: JobManager, retention_seconds: float) -> int:
